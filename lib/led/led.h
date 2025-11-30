@@ -2,34 +2,28 @@
 #define LED_H
 
 #include <stdint.h>
-#include <stdbool.h>
 
-/* ========== PINES ========== */
 #define LED_PIN_RED         13
 #define LED_PIN_GREEN       12
 #define LED_PIN_BLUE        11
 
-#define LED_PWM_FREQ        1000
-#define LED_PWM_MAX         255
+// Umbrales de voltaje de batería 18650 (en mV)
+#define BATTERY_FULL        4200  // 100% carga
+#define BATTERY_GOOD        3700  // ~50% carga
+#define BATTERY_LOW         3400  // ~20% carga
+#define BATTERY_CRITICAL    3200  // <10% carga
 
-typedef enum {
-    LED_COMMON_CATHODE,
-    LED_COMMON_ANODE
-} led_type_t;
+// Inicializa los pines del LED y el ADC para lectura de VSYS
+void led_init(void);
 
-typedef struct {
-    uint8_t red;
-    uint8_t green;
-    uint8_t blue;
-} rgb_color_t;
+// Lee el voltaje de la batería en mV desde VSYS (ADC3/GP29)
+uint16_t led_read_battery_mv(void);
 
-bool led_init(led_type_t type);
-void led_set_color(rgb_color_t color);
-void led_set_percent(uint8_t battery_percent);
+// Actualiza el color del LED según el voltaje de batería
+void led_update_battery_status(void);
+
+// Control manual de colores
+void led_set_color(uint8_t red, uint8_t green, uint8_t blue);
 void led_off(void);
-void led_green(void);
-void led_yellow(void);
-void led_red(void);
-void led_set_brightness(uint8_t brightness);
 
-#endif
+#endif // LED_H

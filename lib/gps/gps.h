@@ -1,12 +1,14 @@
 #ifndef GPS_H
 #define GPS_H
 
+#include <stdbool.h>
+#include <stdint.h>
 #include "pico/stdlib.h"
 
-// --- CONFIGURACIÓN DE PINES ---
+// --- CONFIGURACIÓN DE PINES Y UART GPS ---
 #define GPS_UART_ID     uart1
-#define GPS_UART_TX_PIN 1
-#define GPS_UART_RX_PIN 0
+#define GPS_UART_TX_PIN 4      // Pico TX  -> RX del GPS
+#define GPS_UART_RX_PIN 5      // Pico RX  -> TX del GPS
 #define GPS_BAUD_RATE   9600
 
 // LED indicador de enganche (Fix)
@@ -14,28 +16,29 @@
 
 // Estructura para almacenar los datos procesados
 typedef struct {
-    float latitude;  // Formato Decimal
-    float longitude; // Formato Decimal
-    bool has_fix;    // true = Enganchado, false = Buscando
-    uint8_t satellites;
+    float    latitude;    // Formato decimal
+    float    longitude;   // Formato decimal
+    bool     has_fix;     // true = Enganchado, false = sin fix
+    uint8_t  satellites;  // Número de satélites
 } gps_data_t;
 
 /**
- * @brief Inicializa la UART1 y la interrupción de recepción.
- * Configura también el pin del LED de estado.
+ * @brief Inicializa UART1 y el LED de estado del GPS.
+ * Debe llamarse una sola vez al inicio.
  */
 void gps_init(void);
 
 /**
- * @brief Tarea principal (Polling).
- * Revisa si ha llegado una trama NMEA completa y la procesa.
- * Controla automáticamente el LED de Fix.
+ * @brief Tarea principal del GPS (polling).
+ * Debe llamarse frecuentemente en el loop principal.
+ * Lee bytes de la UART, arma líneas NMEA y parsea $GPGGA.
  */
 void gps_task(void);
 
 /**
  * @brief Obtiene la última posición válida conocida.
+ * @return gps_data_t con lat, lon, has_fix y satélites.
  */
 gps_data_t gps_get_data(void);
 
-#endif // GPS_DRIVER_H
+#endif // GPS_H

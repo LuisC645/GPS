@@ -1,68 +1,240 @@
 #include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+#include <stdlib.h>
+
 #include "pico/stdlib.h"
-#include "hardware/adc.h"
+
+#include "lib/gps/gps.h"
+#include "lib/eeprom/eeprom.h"
+#include "lib/gpslog/gpslog.h"
 #include "lib/led/led.h"
+#include "lib/utils/tracker_utils.h"
 
-#define BATTERY_ADC_PIN     29
-#define BATTERY_ADC_INPUT   3
-#define BATTERY_VOLTAGE_MAX 4200
-#define BATTERY_VOLTAGE_MIN 3200
-#define ADC_VREF_MV         3300
-#define ADC_RESOLUTION      4096
-#define VOLTAGE_DIVIDER     3.0f
+#define CMD_BUF_LEN 64
 
-void battery_init(void)
-{
-    adc_init();
-    adc_gpio_init(BATTERY_ADC_PIN);
-    adc_select_input(BATTERY_ADC_INPUT);
+// ----- Estado de logs en EEPROM (buffer circular) -----
+static uint16_t log_head  = 0;   // siguiente índice de escritura
+static uint16_t log_count = 0;   // registros válidos (<= GPSLOG_MAX_RECORDS)
+
+// Tiempo acumulado con FIX (para STATUS)
+static uint32_t fix_seconds_total = 0;
+
+// Consola: requiere START para aceptar comandos
+static bool terminal_active = false;
+
+// Último estado de GPS para STATUS
+static gps_data_t last_gps_snapshot = {0};
+
+// -----------------------------------------------------------------------------
+// Comandos
+// -----------------------------------------------------------------------------
+static void cmd_handle_start(void) {
+    terminal_active = true;
+    printf("\n[CONSOLE] START\n");
+    printf("Comandos:\n");
+    printf("  FETCH N  - Ultimas N posiciones (KML)\n");
+    printf("  STATUS   - Estado del sistema\n");
+    printf("  CLEAN    - Borrar registros\n");
+    printf("  BAT      - Bateria\n");
+    printf("  STOP     - Cerrar sesion\n\n");
 }
 
-uint16_t battery_read_voltage_mv(void)
-{
-    uint16_t adc_raw = adc_read();
-    float voltage_adc = (adc_raw * ADC_VREF_MV) / (float)ADC_RESOLUTION;
-    float voltage_battery = voltage_adc * VOLTAGE_DIVIDER;
-    return (uint16_t)voltage_battery;
+static void cmd_handle_stop(void) {
+    terminal_active = false;
+    printf("[CONSOLE] STOP. Use START para reabrir.\n\n");
 }
 
-uint8_t battery_get_percent(void)
-{
-    uint16_t voltage = battery_read_voltage_mv();
-    
-    if (voltage >= BATTERY_VOLTAGE_MAX) return 100;
-    if (voltage <= BATTERY_VOLTAGE_MIN) return 0;
-    
-    uint16_t range = BATTERY_VOLTAGE_MAX - BATTERY_VOLTAGE_MIN;
-    uint16_t level = voltage - BATTERY_VOLTAGE_MIN;
-    
-    return (level * 100) / range;
-}
-
-int main() 
-{
-    // Inicializar batería y LED
-    battery_init();
-    led_init(LED_COMMON_CATHODE);
-    
-    // Test rápido de colores
-    led_green();
-    sleep_ms(1000);
-    led_yellow();
-    sleep_ms(1000);
-    led_red();
-    sleep_ms(1000);
-    
-    // Loop principal
-    while (1) {
-        uint16_t voltage = battery_read_voltage_mv();
-        uint8_t percent = battery_get_percent();
-        
-        // Actualizar LED
-        led_set_percent(percent);
-        
-        sleep_ms(2000);
+static void cmd_handle_fetch(int n) {
+    if (n <= 0 || log_count == 0) {
+        printf("[FETCH] No hay registros suficientes.\n\n");
+        return;
     }
-    
+    if (n > log_count) n = log_count;
+
+    uint16_t start_idx = (log_head + GPSLOG_MAX_RECORDS - (uint16_t)n) % GPSLOG_MAX_RECORDS;
+
+    printf("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    printf("<kml xmlns=\"http://www.opengis.net/kml/2.2\">\n");
+    printf("<Document>\n");
+    printf("  <name>Ultimas %d posiciones</name>\n", n);
+
+    for (int i = 0; i < n; i++) {
+        uint16_t idx = (start_idx + (uint16_t)i) % GPSLOG_MAX_RECORDS;
+
+        gpslog_record_t rec;
+        eeprom_status_t st = gpslog_read_record(idx, &rec);
+        if (st != EEPROM_OK || !rec.has_fix) continue;
+
+        printf("  <Placemark>\n");
+        printf("    <name>Pos %d</name>\n", i + 1);
+        printf("    <Point>\n");
+        printf("      <coordinates>%.6f,%.6f,0</coordinates>\n",
+               rec.longitude, rec.latitude);
+        printf("    </Point>\n");
+        printf("  </Placemark>\n");
+    }
+
+    printf("</Document>\n");
+    printf("</kml>\n\n");
+}
+
+static void cmd_handle_status(void) {
+    printf("[STATUS]\n");
+    printf("  GPS:      %s\n", last_gps_snapshot.has_fix ? "ENGANCHADO" : "NO ENGANCHADO");
+    printf("  Sats:     %u\n",  last_gps_snapshot.satellites);
+    printf("  T.fix:    %lus\n", (unsigned long)fix_seconds_total);
+    printf("  Registros:%u / %u\n\n",
+           (unsigned)log_count, (unsigned)GPSLOG_MAX_RECORDS);
+}
+
+static void cmd_handle_clean(void) {
+    gpslog_clear_region(&log_head, &log_count);
+    printf("[CLEAN] Registros borrados.\n\n");
+}
+
+static void cmd_handle_bat(void) {
+    uint16_t mv  = led_read_battery_mv();
+    uint8_t  pct = battery_mv_to_percent(mv);
+
+    led_update_battery_status();  // refresca color
+
+    printf("[BAT]\n");
+    printf("  Voltaje: %u mV\n", mv);
+    printf("  Carga:   %u %%\n\n", pct);
+}
+
+// -----------------------------------------------------------------------------
+// Parser de comandos
+// -----------------------------------------------------------------------------
+static void process_command_line(char *line) {
+    while (*line == ' ' || *line == '\t') line++;
+    if (*line == '\0') return;
+
+    // mayúsculas
+    for (char *p = line; *p; ++p)
+        if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A');
+
+    // START se atiende siempre
+    if (strncmp(line, "START", 5) == 0) {
+        cmd_handle_start();
+        return;
+    }
+
+    if (!terminal_active) return;
+
+    if (strncmp(line, "STOP", 4) == 0) {
+        cmd_handle_stop();
+        return;
+    }
+
+    if (strncmp(line, "FETCH", 5) == 0) {
+        int N = 0;
+        char *p = line + 5;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p) N = atoi(p);
+        cmd_handle_fetch(N);
+        return;
+    }
+
+    if (strcmp(line, "STATUS") == 0) {
+        cmd_handle_status();
+        return;
+    }
+
+    if (strcmp(line, "CLEAN") == 0) {
+        cmd_handle_clean();
+        return;
+    }
+
+    if (strcmp(line, "BAT") == 0) {
+        cmd_handle_bat();
+        return;
+    }
+
+    printf("[CONSOLE] Comando desconocido: '%s'\n\n", line);
+}
+
+// Lee caracteres de la consola USB y arma líneas
+static void console_poll(void) {
+    static char   cmd_buf[CMD_BUF_LEN];
+    static size_t cmd_idx = 0;
+
+    int ch;
+    while ((ch = getchar_timeout_us(0)) != PICO_ERROR_TIMEOUT) {
+        if (ch == '\r' || ch == '\n') {
+            cmd_buf[cmd_idx] = '\0';
+            if (cmd_idx > 0) process_command_line(cmd_buf);
+            cmd_idx = 0;
+        } else if (cmd_idx < CMD_BUF_LEN - 1) {
+            cmd_buf[cmd_idx++] = (char)ch;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// main
+// -----------------------------------------------------------------------------
+int main(void) {
+    stdio_init_all();
+    sleep_ms(2000);
+
+    tracker_print_menu();
+
+    led_init();  // LED + ADC VSYS
+
+    eeprom_status_t est = eeprom_init();
+    if (est != EEPROM_OK) {
+        printf("ERROR: eeprom_init() = %d\n", est);
+        while (1) sleep_ms(1000);
+    }
+
+    gpslog_clear_region(&log_head, &log_count);
+    gps_init();
+
+    uint32_t last_gps_ms  = 0;
+    uint32_t last_batt_ms = 0;
+
+    while (true) {
+        gps_task();     // IRQ UART + polling
+        console_poll(); // consola por polling
+
+        uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+
+        // === GPS cada 5 segundos ===
+        if (now_ms - last_gps_ms >= 5000) {   // 5000 ms = 5 s
+            last_gps_ms = now_ms;
+
+            gps_data_t gd = gps_get_data();
+            last_gps_snapshot = gd;
+
+            if (gd.has_fix) {
+                fix_seconds_total++;
+
+                gpslog_record_t rec;
+                rec.latitude   = gd.latitude;
+                rec.longitude  = gd.longitude;
+                rec.has_fix    = gd.has_fix;
+                rec.satellites = gd.satellites;
+                rec.reserved   = 0xFFFF;
+
+                // buffer circular
+                eeprom_status_t wr = gpslog_save_record(log_head, &rec);
+                if (wr == EEPROM_OK) {
+                    log_head = (uint16_t)((log_head + 1) % GPSLOG_MAX_RECORDS);
+                    if (log_count < GPSLOG_MAX_RECORDS) log_count++;
+                }
+            }
+        }
+
+        // Actualizar LED de batería cada 5 s (silencioso)
+        if (now_ms - last_batt_ms >= 5000) {
+            last_batt_ms = now_ms;
+            led_update_battery_status();
+        }
+
+        sleep_ms(5);
+    }
+
     return 0;
 }

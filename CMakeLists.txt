@@ -37,8 +37,10 @@ pico_sdk_init()
 
 add_executable(Lab05 Lab05.c 
             lib/eeprom/eeprom.c
+            lib/gpslog/gpslog.c
             lib/led/led.c
             lib/gps/gps.c
+            lib/utils/tracker_utils.c
             )
 
 pico_set_program_name(Lab05 "Lab05")
