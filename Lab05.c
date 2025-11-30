@@ -17,13 +17,13 @@
 static uint16_t log_head  = 0;   // siguiente índice de escritura
 static uint16_t log_count = 0;   // registros válidos (<= GPSLOG_MAX_RECORDS)
 
-// Tiempo acumulado con FIX (para STATUS)
+// Tiempo acumulado con FIX (para STATUS) – en segundos
 static uint32_t fix_seconds_total = 0;
 
 // Consola: requiere START para aceptar comandos
 static bool terminal_active = false;
 
-// Último estado de GPS para STATUS
+// Último estado de GPS para STATUS y para los logs
 static gps_data_t last_gps_snapshot = {0};
 
 // -----------------------------------------------------------------------------
@@ -192,8 +192,10 @@ int main(void) {
     gpslog_clear_region(&log_head, &log_count);
     gps_init();
 
-    uint32_t last_gps_ms  = 0;
-    uint32_t last_batt_ms = 0;
+    // Timers independientes
+    uint32_t last_fix_ms  = 0;   // para T.fix (1 s)
+    uint32_t last_log_ms  = 0;   // para guardar en EEPROM (5 s)
+    uint32_t last_batt_ms = 0;   // para LED de batería (5 s)
 
     while (true) {
         gps_task();     // IRQ UART + polling
@@ -201,16 +203,24 @@ int main(void) {
 
         uint32_t now_ms = to_ms_since_boot(get_absolute_time());
 
-        // === GPS cada 5 segundos ===
-        if (now_ms - last_gps_ms >= 5000) {   // 5000 ms = 5 s
-            last_gps_ms = now_ms;
+        // === 1) Actualizar estado GPS y T.fix cada 1 s ===
+        if (now_ms - last_fix_ms >= 1000) {
+            last_fix_ms = now_ms;
 
             gps_data_t gd = gps_get_data();
             last_gps_snapshot = gd;
 
             if (gd.has_fix) {
-                fix_seconds_total++;
+                fix_seconds_total++;   // T.fix suma de a 1 s reales
+            }
+        }
 
+        // === 2) Guardar en EEPROM cada 5 s si hay FIX ===
+        if (now_ms - last_log_ms >= 5000) {   // 5000 ms = 5 s
+            last_log_ms = now_ms;
+
+            gps_data_t gd = last_gps_snapshot;  // usamos el último estado conocido
+            if (gd.has_fix) {
                 gpslog_record_t rec;
                 rec.latitude   = gd.latitude;
                 rec.longitude  = gd.longitude;
@@ -227,7 +237,7 @@ int main(void) {
             }
         }
 
-        // Actualizar LED de batería cada 5 s (silencioso)
+        // === 3) Actualizar LED de batería cada 5 s (silencioso) ===
         if (now_ms - last_batt_ms >= 5000) {
             last_batt_ms = now_ms;
             led_update_battery_status();
